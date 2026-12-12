@@ -14,6 +14,10 @@ pub mod letter;
 pub mod ui;
 
 fn main() -> ExitCode {
+  // Libraries such as rfd and eframe report failures only through `log`; show warnings and errors
+  // on stderr. RUST_LOG overrides the level.
+  env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
   if env::args().len() <= 1 {
     return match ui::run() {
       Ok(()) => ExitCode::SUCCESS,

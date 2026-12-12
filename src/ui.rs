@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -40,6 +41,8 @@ struct LetterApp {
   output: String,
   font: String,
   status: Arc<Mutex<JobStatus>>,
+  /// Receives the result of the open "Choose File" dialog, if there is one.
+  csv_dialog: Option<Receiver<Option<PathBuf>>>,
 }
 
 impl Default for LetterApp {
@@ -51,11 +54,44 @@ impl Default for LetterApp {
       output: String::new(),
       font: "font.ttf".to_string(),
       status: Arc::default(),
+      csv_dialog: None,
     }
   }
 }
 
 impl LetterApp {
+  /// Opens the file dialog on its own thread: it blocks until closed, and blocking the UI thread
+  /// would freeze the window (and make the compositor flag it as not responding).
+  fn choose_csv(&mut self, parent: &eframe::Frame, ctx: egui::Context) {
+    let dialog = rfd::FileDialog::new()
+      .set_title("Select your input file of recipients")
+      .add_filter("Comma Separated Values File", &["csv"])
+      .set_parent(parent);
+    let (sender, receiver) = mpsc::channel();
+    self.csv_dialog = Some(receiver);
+    thread::spawn(move || {
+      sender.send(dialog.pick_file()).ok();
+      ctx.request_repaint();
+    });
+  }
+
+  /// Takes the file chosen in the dialog once it closes.
+  fn poll_csv_dialog(&mut self) {
+    let Some(receiver) = &self.csv_dialog else {
+      return;
+    };
+    match receiver.try_recv() {
+      Ok(picked) => {
+        if let Some(path) = picked {
+          self.csv = Some(path);
+        }
+        self.csv_dialog = None;
+      },
+      Err(TryRecvError::Disconnected) => self.csv_dialog = None,
+      Err(TryRecvError::Empty) => {},
+    }
+  }
+
   /// The job the form describes, or `None` while anything is missing or not a valid size.
   fn params(&self) -> Option<LetterParams> {
     let size = |text: &str| text.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
@@ -89,7 +125,8 @@ impl LetterApp {
 }
 
 impl eframe::App for LetterApp {
-  fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+  fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    self.poll_csv_dialog();
     let status = self.status.lock().unwrap().clone();
     let busy = matches!(status, JobStatus::Drawing { .. } | JobStatus::Saving);
 
@@ -99,13 +136,9 @@ impl eframe::App for LetterApp {
 
       ui.label("Address Book File:");
       ui.horizontal(|ui| {
-        if ui.button("Choose File").clicked()
-          && let Some(path) = rfd::FileDialog::new()
-            .set_title("Select your input file of recipients")
-            .add_filter("Comma Separated Values File", &["csv"])
-            .pick_file()
-        {
-          self.csv = Some(path);
+        let choose = ui.add_enabled(self.csv_dialog.is_none(), egui::Button::new("Choose File"));
+        if choose.clicked() {
+          self.choose_csv(frame, ui.ctx().clone());
         }
         match &self.csv {
           Some(path) => ui.label(path.display().to_string()),
