@@ -1,53 +1,58 @@
 use std::env;
+use std::process::ExitCode;
 
-use andrew::text::load_font_file;
 use clap::Parser;
-use druid::{AppLauncher, WindowDesc};
-use gen::{generate_pdf, get_recipients};
-use indicatif::ProgressBar;
-use ui::{build_root_widget, UiDelegate};
+use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::args::{LetterParams, LetterState};
+use crate::args::LetterParams;
+use crate::generate::{Progress, generate_letters};
 
 pub mod args;
 pub mod entry;
-pub mod gen;
+pub mod generate;
 pub mod letter;
 pub mod ui;
 
-fn main() {
-  if env::args().len() > 1 {
-    let args = LetterParams::parse();
-    let font = load_font_file(args.font);
-    let valid_entries = get_recipients(args.csv);
-    let progress = ProgressBar::new((valid_entries.len() - 1) as u64).with_message("Generating Letters");
-    generate_pdf(
-      valid_entries,
-      font,
-      args.letter_width,
-      args.letter_height,
-      args.output,
-      |_| progress.inc(1),
-      || progress.reset(),
-      || {
-        progress.finish_and_clear();
-        println!("Saving PDF to Disk...");
+fn main() -> ExitCode {
+  if env::args().len() <= 1 {
+    return match ui::run() {
+      Ok(()) => ExitCode::SUCCESS,
+      Err(e) => {
+        eprintln!("error: could not open the window: {e}");
+        ExitCode::FAILURE
       },
-    );
-  } else {
-    // Launch UI
-    let main_window = WindowDesc::new(build_root_widget).title("Letter Gen").resizable(false);
-
-    // create the initial app state
-    let initial_state = LetterState {
-      font: "font.ttf".to_string(),
-      ..Default::default()
     };
+  }
 
-    // start the application
-    AppLauncher::with_window(main_window)
-      .delegate(UiDelegate)
-      .launch(initial_state)
-      .expect("Failed to launch application");
+  let params = LetterParams::parse();
+  let progress = CliProgress(
+    ProgressBar::no_length()
+      .with_style(ProgressStyle::with_template("{msg} {wide_bar} {pos}/{len}").unwrap())
+      .with_message("Generating Letters"),
+  );
+  match generate_letters(&params, &progress) {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(e) => {
+      progress.0.abandon();
+      eprintln!("error: {e}");
+      ExitCode::FAILURE
+    },
+  }
+}
+
+struct CliProgress(ProgressBar);
+
+impl Progress for CliProgress {
+  fn started(&self, total: u32) {
+    self.0.set_length(total.into());
+  }
+
+  fn letter_drawn(&self, _done: u32) {
+    self.0.inc(1);
+  }
+
+  fn saving(&self) {
+    self.0.finish_and_clear();
+    println!("Saving PDF to Disk...");
   }
 }

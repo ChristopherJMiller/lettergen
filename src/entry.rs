@@ -1,5 +1,6 @@
 use serde::Deserialize;
 
+/// A row of the address book CSV. Any column may be blank.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct RecipientEntry {
@@ -14,24 +15,15 @@ pub struct RecipientEntry {
 }
 
 impl RecipientEntry {
-  pub fn is_valid(&self) -> bool {
-    self.name.is_some()
-      && self.street.is_some()
-      && self.city.is_some()
-      && self.state.is_some()
-      && self.zip_code.is_some()
-  }
-}
-
-impl Into<Recipient> for RecipientEntry {
-  fn into(self) -> Recipient {
-    Recipient {
-      name: self.name.unwrap(),
-      street: self.street.unwrap(),
-      city: self.city.unwrap(),
-      state: self.state.unwrap(),
-      zip_code: self.zip_code.unwrap(),
-    }
+  /// The complete address, or `None` if any column is blank.
+  pub fn into_recipient(self) -> Option<Recipient> {
+    Some(Recipient {
+      name: self.name?,
+      street: self.street?,
+      city: self.city?,
+      state: self.state?,
+      zip_code: self.zip_code?,
+    })
   }
 }
 
@@ -45,20 +37,12 @@ pub struct Recipient {
 }
 
 impl Recipient {
-  pub fn get_letter_line_one(&self) -> String {
-    self.name.clone()
-  }
-
-  pub fn get_letter_line_two(&self) -> String {
-    self.street.clone()
-  }
-
-  pub fn get_letter_line_three(&self) -> String {
-    format!(
-      "{}, {} {}",
-      self.city.clone(),
-      self.state.clone(),
-      self.zip_code.clone()
-    )
+  /// The address as it is printed: name, street, then "City, ST 12345".
+  pub fn lines(&self) -> [String; 3] {
+    [
+      self.name.clone(),
+      self.street.clone(),
+      format!("{}, {} {}", self.city, self.state, self.zip_code),
+    ]
   }
 }

@@ -1,165 +1,217 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use andrew::text::load_font_file;
-use druid::widget::{Align, Button, Flex, Label, ProgressBar, TextBox};
-use druid::{
-  commands, AppDelegate, Command, DelegateCtx, Env, ExtEventSink, FileDialogOptions, FileSpec, Handled, Selector,
-  Target, Widget, WidgetExt,
-};
+use eframe::egui;
 
-use crate::args::LetterState;
-use crate::gen::{generate_pdf, get_recipients};
+use crate::args::LetterParams;
+use crate::generate::{Progress, generate_letters};
 
-const PROGRESS_TOTAL_ITEMS: Selector<u32> = Selector::new("progress_total_items");
-const PROGRESS: Selector<u32> = Selector::new("generate_pdf_progress");
-
-pub fn handle_generate_pdf(sink: ExtEventSink, data: LetterState) {
-  thread::spawn(move || {
-    let font = load_font_file(data.font);
-    let valid_entries = get_recipients(data.csv);
-    let output_file = if Path::new(&data.output).extension().is_some() {
-      data.output.clone()
-    } else {
-      let mut path = PathBuf::from(data.output.as_str());
-      path.set_extension("pdf");
-      path.to_string_lossy().to_string()
-    };
-    sink
-      .submit_command(PROGRESS_TOTAL_ITEMS, valid_entries.len() as u32 - 1, Target::Auto)
-      .expect("Failed to send command");
-    generate_pdf(
-      valid_entries,
-      font,
-      data.letter_width.parse::<f32>().unwrap(),
-      data.letter_height.parse::<f32>().unwrap(),
-      output_file,
-      |total_complete| {
-        sink
-          .submit_command(PROGRESS, total_complete, Target::Auto)
-          .expect("Failed to send command");
-      },
-      || {
-        sink
-          .submit_command(PROGRESS, 0, Target::Auto)
-          .expect("Failed to send command")
-      },
-      || {},
-    );
-    sink
-      .submit_command(PROGRESS_TOTAL_ITEMS, 0, Target::Auto)
-      .expect("Failed to send command");
-  });
+/// Opens the Letter Gen window and blocks until it is closed.
+pub fn run() -> eframe::Result {
+  let options = eframe::NativeOptions {
+    viewport: egui::ViewportBuilder::default()
+      .with_title("Letter Gen")
+      .with_inner_size([480.0, 310.0])
+      .with_resizable(false),
+    ..Default::default()
+  };
+  eframe::run_native("Letter Gen", options, Box::new(|_| Ok(Box::new(LetterApp::default()))))
 }
 
-pub fn build_root_widget() -> impl Widget<LetterState> {
-  let csv = FileSpec::new("Comma Separated Values File", &["csv"]);
+/// What the background job is doing. Shared between it and the window.
+#[derive(Clone, Default)]
+enum JobStatus {
+  #[default]
+  Idle,
+  Drawing {
+    done: u32,
+    total: u32,
+  },
+  Saving,
+  Finished(String),
+  Failed(String),
+}
 
-  let title = Label::new("Letter Gen").with_text_size(36.0).align_left();
+struct LetterApp {
+  csv: Option<PathBuf>,
+  letter_width: String,
+  letter_height: String,
+  output: String,
+  font: String,
+  status: Arc<Mutex<JobStatus>>,
+}
 
-  let csv_label = Label::new("Address Book File:").align_left();
+impl Default for LetterApp {
+  fn default() -> Self {
+    Self {
+      csv: None,
+      letter_width: String::new(),
+      letter_height: String::new(),
+      output: String::new(),
+      font: "font.ttf".to_string(),
+      status: Arc::default(),
+    }
+  }
+}
 
-  let csv_file = FileDialogOptions::new()
-    .allowed_types(vec![csv])
-    .default_type(csv)
-    .name_label("CSV")
-    .title("Select your input file of recipients")
-    .button_text("Choose File");
+impl LetterApp {
+  /// The job the form describes, or `None` while anything is missing or not a valid size.
+  fn params(&self) -> Option<LetterParams> {
+    let size = |text: &str| text.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    let output = self.output.trim();
+    if output.is_empty() {
+      return None;
+    }
+    Some(LetterParams {
+      csv: self.csv.as_ref()?.to_string_lossy().into_owned(),
+      letter_width: size(&self.letter_width)?,
+      letter_height: size(&self.letter_height)?,
+      font: self.font.clone(),
+      output: with_pdf_extension(output),
+    })
+  }
 
-  let csv_file_button = Button::new("Choose File")
-    .on_click(move |ctx, _, _| ctx.submit_command(commands::SHOW_OPEN_PANEL.with(csv_file.clone())));
+  fn start(&self, params: LetterParams, ctx: egui::Context) {
+    let progress = WindowProgress {
+      status: self.status.clone(),
+      ctx,
+    };
+    progress.set(JobStatus::Drawing { done: 0, total: 0 });
+    thread::spawn(move || {
+      let outcome = match generate_letters(&params, &progress) {
+        Ok(()) => JobStatus::Finished(params.output),
+        Err(e) => JobStatus::Failed(e),
+      };
+      progress.set(outcome);
+    });
+  }
+}
 
-  let csv_path = Label::new(|data: &LetterState, _: &Env| data.csv.clone());
+impl eframe::App for LetterApp {
+  fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    let status = self.status.lock().unwrap().clone();
+    let busy = matches!(status, JobStatus::Drawing { .. } | JobStatus::Saving);
 
-  let csv_row = Flex::row()
-    .with_child(csv_file_button)
-    .with_spacer(10.0)
-    .with_child(csv_path)
-    .align_left();
+    egui::CentralPanel::default().show(ui, |ui| {
+      ui.heading(egui::RichText::new("Letter Gen").size(36.0));
+      ui.add_space(16.0);
 
-  let letter_dim_label = Label::new("Letter Size: ");
-  let letter_width_input = TextBox::new()
-    .with_placeholder("Width")
-    .with_text_size(18.0)
-    .lens(LetterState::letter_width);
-  let letter_height_input = TextBox::new()
-    .with_placeholder("Height")
-    .with_text_size(18.0)
-    .lens(LetterState::letter_height);
-  let letter_in_label = Label::new(" in.");
-  let letter_x_label = Label::new(" in. x ");
+      ui.label("Address Book File:");
+      ui.horizontal(|ui| {
+        if ui.button("Choose File").clicked()
+          && let Some(path) = rfd::FileDialog::new()
+            .set_title("Select your input file of recipients")
+            .add_filter("Comma Separated Values File", &["csv"])
+            .pick_file()
+        {
+          self.csv = Some(path);
+        }
+        match &self.csv {
+          Some(path) => ui.label(path.display().to_string()),
+          None => ui.weak("No file chosen"),
+        };
+      });
+      ui.add_space(8.0);
 
-  let letter_size_row = Flex::row()
-    .with_child(letter_dim_label)
-    .with_child(letter_width_input)
-    .with_child(letter_x_label)
-    .with_child(letter_height_input)
-    .with_child(letter_in_label)
-    .align_left();
+      ui.horizontal(|ui| {
+        ui.label("Letter Size:");
+        ui.add(
+          egui::TextEdit::singleline(&mut self.letter_width)
+            .hint_text("Width")
+            .desired_width(60.0),
+        );
+        ui.label("in. x");
+        ui.add(
+          egui::TextEdit::singleline(&mut self.letter_height)
+            .hint_text("Height")
+            .desired_width(60.0),
+        );
+        ui.label("in.");
+      });
+      ui.add_space(8.0);
 
-  let output_file_label = Label::new("Output File Name: ");
-  let output_file_input = TextBox::new().with_text_size(18.0).lens(LetterState::output);
-  let output_file_row = Flex::row()
-    .with_child(output_file_label)
-    .with_spacer(5.0)
-    .with_child(output_file_input)
-    .align_left();
+      ui.horizontal(|ui| {
+        ui.label("Output File Name:");
+        ui.text_edit_singleline(&mut self.output);
+      });
+      ui.add_space(12.0);
 
-  let gen_button = Button::new("Generate Letters")
-    .expand_width()
-    .on_click(move |ctx, data: &mut LetterState, _env| {
-      if data.inputs_valid() {
-        handle_generate_pdf(ctx.get_external_handle(), data.clone());
+      let params = self.params().filter(|_| !busy);
+      ui.add_enabled_ui(params.is_some(), |ui| {
+        let generate = ui.add_sized([ui.available_width(), 28.0], egui::Button::new("Generate Letters"));
+        if generate.clicked()
+          && let Some(params) = params
+        {
+          self.start(params, ui.ctx().clone());
+        }
+      });
+      ui.add_space(4.0);
+
+      let fraction = match status {
+        JobStatus::Drawing { done, total } if total > 0 => done as f32 / total as f32,
+        JobStatus::Saving | JobStatus::Finished(_) => 1.0,
+        _ => 0.0,
+      };
+      ui.add(egui::ProgressBar::new(fraction));
+
+      match status {
+        JobStatus::Idle => {},
+        JobStatus::Drawing { done, total } => {
+          ui.label(format!("Drawing letter {done} of {total}…"));
+        },
+        JobStatus::Saving => {
+          ui.label("Saving PDF…");
+        },
+        JobStatus::Finished(path) => {
+          ui.label(format!("Saved {path}"));
+        },
+        JobStatus::Failed(error) => {
+          ui.colored_label(ui.visuals().error_fg_color, error);
+        },
       }
     });
-
-  let progress = ProgressBar::new().expand_width().lens(LetterState::progress);
-
-  let layout = Flex::column()
-    .with_child(title)
-    .with_spacer(20.0)
-    .with_child(csv_label)
-    .with_spacer(5.0)
-    .with_child(csv_row)
-    .with_spacer(10.0)
-    .with_child(letter_size_row)
-    .with_spacer(10.0)
-    .with_child(output_file_row)
-    .with_spacer(10.0)
-    .with_child(gen_button)
-    .with_spacer(5.0)
-    .with_child(progress)
-    .padding(10.0);
-
-  Align::left(layout)
+  }
 }
 
-pub struct UiDelegate;
+/// Reports progress to the window by updating the shared status and asking for a repaint.
+struct WindowProgress {
+  status: Arc<Mutex<JobStatus>>,
+  ctx: egui::Context,
+}
 
-impl AppDelegate<LetterState> for UiDelegate {
-  fn command(
-    &mut self,
-    _ctx: &mut DelegateCtx,
-    _target: Target,
-    cmd: &Command,
-    data: &mut LetterState,
-    _env: &Env,
-  ) -> Handled {
-    if let Some(file_info) = cmd.get(commands::OPEN_FILE) {
-      data.csv = file_info.path().to_str().unwrap().to_string();
-      return Handled::Yes;
+impl WindowProgress {
+  fn set(&self, status: JobStatus) {
+    *self.status.lock().unwrap() = status;
+    self.ctx.request_repaint();
+  }
+}
+
+impl Progress for WindowProgress {
+  fn started(&self, total: u32) {
+    self.set(JobStatus::Drawing { done: 0, total });
+  }
+
+  fn letter_drawn(&self, done: u32) {
+    if let JobStatus::Drawing { done: shown, .. } = &mut *self.status.lock().unwrap() {
+      *shown = (*shown).max(done);
     }
-    if let Some(&total) = cmd.get(PROGRESS_TOTAL_ITEMS) {
-      data.work_items_complete = 0;
-      data.total_work_items = total;
-      data.progress = 0.0;
-    }
-    if let Some(&progress) = cmd.get(PROGRESS) {
-      data.work_items_complete = progress;
-      if data.total_work_items > 0 {
-        data.progress = data.work_items_complete as f64 / data.total_work_items as f64;
-      }
-    }
-    Handled::No
+    self.ctx.request_repaint();
+  }
+
+  fn saving(&self) {
+    self.set(JobStatus::Saving);
+  }
+}
+
+/// Adds `.pdf` when the name has no extension.
+fn with_pdf_extension(output: &str) -> String {
+  if Path::new(output).extension().is_some() {
+    output.to_string()
+  } else {
+    PathBuf::from(output)
+      .with_extension("pdf")
+      .to_string_lossy()
+      .into_owned()
   }
 }

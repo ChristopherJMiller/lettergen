@@ -1,65 +1,56 @@
 {
-  description = "Quatrix";
+  description = "lettergen: print addresses from a CSV onto envelopes";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
-    rust-overlay.url = "github:oxalica/rust-overlay";
-    flake-utils.url  = "github:numtide/flake-utils";
-
-    crane = {
-      url = "github:ipetkov/crane";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-      };
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
+    flake-utils.url = "github:numtide/flake-utils";
+    crane.url = "github:ipetkov/crane";
   };
 
   # Based on https://github.com/oxalica/rust-overlay
   outputs = { self, nixpkgs, rust-overlay, flake-utils, crane, ... }:
     flake-utils.lib.eachDefaultSystem (system:
       let
-        # Input pkgs
-        overlays = [ (import rust-overlay) ];
         pkgs = import nixpkgs {
-          inherit system overlays;
+          inherit system;
+          overlays = [ (import rust-overlay) ];
         };
 
-        # Setup crane with toolchain
+        # Toolchain pinned by rust-toolchain.toml
         rustToolchain = pkgs.pkgsBuildHost.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
-        # crane define src
-        src = craneLib.cleanCargoSource ./.;
+        inputs = import ./nix/inputs.nix { inherit pkgs; };
+        runtimeLibraryPath = pkgs.lib.makeLibraryPath inputs.runtimeInputs;
 
-        runtimeInputs = (import ./nix/inputs.nix pkgs).runtimeInputs;
-        buildInputs = (import ./nix/inputs.nix pkgs).buildInputs ++ [ rustToolchain ];
-
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath buildInputs;
-
-        # build artifacts
         commonArgs = {
-          inherit src buildInputs;
+          src = craneLib.cleanCargoSource ./.;
+          strictDeps = true;
+          nativeBuildInputs = inputs.buildInputs;
         };
 
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-        bin = craneLib.buildPackage (commonArgs // {
+        lettergen = craneLib.buildPackage (commonArgs // {
           inherit cargoArtifacts;
+          # The window's libraries are dlopen'd, so they never show up as NEEDED; add them to the
+          # rpath after fixup has shrunk it.
+          postFixup = ''
+            patchelf --add-rpath ${runtimeLibraryPath} $out/bin/lettergen
+          '';
         });
-    in
-    with pkgs;
-    {
-      devShells.default = mkShell {
-        inherit LD_LIBRARY_PATH;
+      in
+      {
+        packages.default = lettergen;
 
-        inputsFrom = [ bin ];
-      };
-      packages = {
-        inherit LD_LIBRARY_PATH;
-        inherit bin;
-        inherit runtimeInputs;
-        default = bin;
-      };
-    }
-  );
+        devShells.default = craneLib.devShell {
+          inputsFrom = [ lettergen ];
+          LD_LIBRARY_PATH = runtimeLibraryPath;
+          RUST_BACKTRACE = 1;
+        };
+      });
 }

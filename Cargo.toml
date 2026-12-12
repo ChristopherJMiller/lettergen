@@ -1,15 +1,19 @@
 [package]
 name = "lettergen"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.100"
 
 [dependencies]
-andrew = { git = "https://github.com/ChristopherJMiller/andrew.git" }
-image = "0.23"
-csv = "1.1"
+ab_glyph = "0.2"
+csv = "1.4"
 serde = { version = "1.0", features = ["derive"] }
-indicatif = "0.16"
-printpdf = "0.5.0"
-clap = { version = "3", features = ["derive"] }
-druid = "0.7"
-rayon = "1"
+indicatif = "0.18"
+printpdf = { version = "0.13", default-features = false }
+clap = { version = "4.6", features = ["derive"] }
+eframe = "0.38"
+rfd = "0.18"
+rayon = "1.12"
+
+[profile.release]
+strip = true
