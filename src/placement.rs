@@ -198,10 +198,10 @@ impl Profile {
       }
     };
     let first = match self.quarter_turns % 4 {
-      0 => "top edge going in first",
-      1 => "return-address end going in first",
-      2 => "bottom edge going in first",
-      _ => "return-address end going in last",
+      0 => "flap edge going in first",
+      1 => "flap edge on your left and the return-address end going in first",
+      2 => "flap edge going in last",
+      _ => "flap edge on your right and the return-address end going in last",
     };
     format!("{shape}, print side facing you, {position}, {first}.")
   }

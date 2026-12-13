@@ -14,7 +14,7 @@ use crate::calibration::{self, MEASURE_AT_MM};
 use crate::generate::{Progress, render_all};
 use crate::layout::{EnvelopeSize, Layout, RectIn};
 use crate::placement::{Align, Profile, full_page_pdf, placed_pdf};
-use crate::printing::{Capabilities, CupsClient, JobOptions, JobState, JobStatus, PrinterInfo, PrinterState};
+use crate::printing::{Capabilities, CupsClient, JobOptions, JobState, JobStatus, Margins, PrinterInfo, PrinterState};
 use crate::render::render_envelope;
 use crate::settings::profile_key;
 
@@ -157,6 +157,26 @@ pub(super) fn default_profile(caps: &Capabilities, envelope: &EnvelopeSize) -> P
   };
   profile.loading_note = profile.suggested_loading_note(envelope);
   profile
+}
+
+/// The margins the printer can't print in on a page of this size. For a size it doesn't list (a custom
+/// size), printers report no margins or zeros, which plain stock can't really have, so this takes the
+/// widest margins among the sizes it does list.
+pub(super) fn page_margins(caps: &Capabilities, width_hmm: i32, height_hmm: i32) -> Margins {
+  let near = |a: i32, b: i32| (a - b).abs() <= 100;
+  match caps
+    .media
+    .iter()
+    .find(|media| near(media.width_hmm, width_hmm) && near(media.height_hmm, height_hmm))
+  {
+    Some(media) => media.margins_hmm,
+    None => caps.media.iter().fold(Margins::default(), |widest, media| Margins {
+      top: widest.top.max(media.margins_hmm.top),
+      right: widest.right.max(media.margins_hmm.right),
+      bottom: widest.bottom.max(media.margins_hmm.bottom),
+      left: widest.left.max(media.margins_hmm.left),
+    }),
+  }
 }
 
 /// "Letter · 8.5 × 11 in" from a PWG media keyword and size.
@@ -324,13 +344,7 @@ impl LetterApp {
   pub(super) fn printable_area(&self) -> Option<RectIn> {
     let profile = self.profile()?;
     let caps = self.selected_capabilities()?;
-    let near = |a: i32, b: i32| (a - b).abs() <= 100;
-    let margins = caps
-      .media
-      .iter()
-      .find(|media| near(media.width_hmm, profile.page_width_hmm) && near(media.height_hmm, profile.page_height_hmm))
-      .map(|media| media.margins_hmm)
-      .unwrap_or_default();
+    let margins = page_margins(caps, profile.page_width_hmm, profile.page_height_hmm);
     let inches = |hmm: i32| hmm as f32 / 2540.0;
     let margins = [margins.top, margins.right, margins.bottom, margins.left].map(inches);
     profile.printable_on_envelope(&self.settings.layout.envelope, margins)
@@ -1116,7 +1130,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::printing::{CustomRange, Margins, Media};
+  use crate::printing::{CustomRange, Media};
 
   fn media(keyword: &str, width_hmm: i32, height_hmm: i32) -> Media {
     Media {
@@ -1171,6 +1185,32 @@ mod tests {
       default_profile(&lists_a7, &a7).media_keyword.as_deref(),
       Some("na_a7_5.25x7.25in")
     );
+  }
+
+  #[test]
+  fn custom_sizes_take_the_widest_listed_margins() {
+    let bordered = |keyword: &str, w, h, [top, right, bottom, left]: [i32; 4]| Media {
+      margins_hmm: Margins {
+        top,
+        right,
+        bottom,
+        left,
+      },
+      ..media(keyword, w, h)
+    };
+    let caps = caps(
+      vec![
+        bordered("iso_a4_210x297mm", 21000, 29700, [500, 340, 500, 340]),
+        bordered("na_letter_8.5x11in", 21590, 27940, [500, 630, 500, 640]),
+        media("oe_photo-l_3.5x5in", 8890, 12700),
+      ],
+      None,
+    );
+    let letter = page_margins(&caps, 21590, 27940);
+    assert_eq!((letter.right, letter.left), (630, 640));
+    assert!(page_margins(&caps, 8890, 12700).is_zero());
+    let a7 = page_margins(&caps, 13335, 18415);
+    assert_eq!((a7.top, a7.right, a7.bottom, a7.left), (500, 630, 500, 640));
   }
 
   #[test]
