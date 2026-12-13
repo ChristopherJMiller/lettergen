@@ -1,15 +1,20 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ab_glyph::FontRef;
-use csv::Reader;
+use ab_glyph::FontArc;
 use printpdf::{
   Mm, Op, PdfDocument, PdfPage, PdfSaveOptions, RawImage, RawImageData, RawImageFormat, XObjectTransform,
 };
 use rayon::prelude::*;
 
+use crate::address::AddressBook;
 use crate::args::LetterParams;
-use crate::entry::{Recipient, RecipientEntry};
-use crate::letter::{Bitmap, DPI, draw_letter};
+use crate::layout::{EnvelopeSize, FontChoice, Layout, ReturnAddress};
+use crate::render::{Bitmap, load_font, render_envelope};
+use crate::settings::Settings;
+
+/// Resolution of exported PDFs, in dots per inch.
+pub const EXPORT_DPI: f32 = 300.0;
 
 /// Receives progress while letters are generated.
 pub trait Progress: Sync {
@@ -22,74 +27,138 @@ pub trait Progress: Sync {
   fn saving(&self);
 }
 
-/// Reads the address book, draws one letter per recipient with the sender's return address, and
-/// saves them as a PDF with one letter per page.
-pub fn generate_letters(params: &LetterParams, progress: &impl Progress) -> Result<(), String> {
-  let font_data = std::fs::read(&params.font).map_err(|e| format!("Could not open font {}: {e}", params.font))?;
-  let font =
-    FontRef::try_from_slice(&font_data).map_err(|_| format!("{} is not a TrueType or OpenType font", params.font))?;
-
-  let mut recipients = get_recipients(&params.csv)?;
-  if recipients.is_empty() {
-    return Err(format!(
-      "{} has no complete rows; the first one must be the sender",
-      params.csv
-    ));
+/// The return address lines `layout` asks for, and the book entry they came from (which is then
+/// not addressed as a recipient).
+pub fn return_address(book: &AddressBook, layout: &Layout) -> (Option<Vec<String>>, Option<usize>) {
+  match layout.return_address {
+    ReturnAddress::FirstRow => match book.first_complete() {
+      Some(i) => (
+        book.entries[i].address.as_ref().map(|a| a.lines(layout.line_style())),
+        Some(i),
+      ),
+      None => (None, None),
+    },
+    ReturnAddress::Custom => (custom_return_lines(layout), None),
+    ReturnAddress::None => (None, None),
   }
-  let sender = recipients.remove(0);
-  let size = (params.letter_width, params.letter_height);
+}
 
-  progress.started(recipients.len() as u32);
-  let drawn = AtomicU32::new(0);
-  let letters: Vec<_> = recipients
-    .par_iter()
-    .map(|recipient| {
-      let letter = draw_letter(&font, size, &sender, recipient);
-      progress.letter_drawn(drawn.fetch_add(1, Ordering::Relaxed) + 1);
-      letter
+/// The saved return address text as lines, or `None` if it's blank.
+pub fn custom_return_lines(layout: &Layout) -> Option<Vec<String>> {
+  let lines: Vec<String> = layout
+    .return_text
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .map(|line| {
+      if layout.uppercase {
+        line.to_uppercase()
+      } else {
+        line.to_string()
+      }
     })
     .collect();
+  (!lines.is_empty()).then_some(lines)
+}
 
+/// Renders envelopes in parallel at `dpi`.
+pub fn render_all(
+  layout: &Layout,
+  font: &FontArc,
+  sender: Option<&[String]>,
+  recipients: &[Vec<String>],
+  dpi: f32,
+  progress: &impl Progress,
+) -> Vec<Bitmap> {
+  progress.started(recipients.len() as u32);
+  let drawn = AtomicU32::new(0);
+  recipients
+    .par_iter()
+    .map(|lines| {
+      let envelope = render_envelope(layout, font, sender, lines, dpi).bitmap;
+      progress.letter_drawn(drawn.fetch_add(1, Ordering::Relaxed) + 1);
+      envelope
+    })
+    .collect()
+}
+
+/// Saves one envelope-sized page per recipient as a PDF.
+pub fn export_pdf(
+  layout: &Layout,
+  font: &FontArc,
+  sender: Option<&[String]>,
+  recipients: &[Vec<String>],
+  output: &Path,
+  progress: &impl Progress,
+) -> Result<(), String> {
+  let envelopes = render_all(layout, font, sender, recipients, EXPORT_DPI, progress);
   progress.saving();
-  std::fs::write(&params.output, build_pdf(letters, size))
-    .map_err(|e| format!("Could not write {}: {e}", params.output))
+  let pdf = envelope_pdf(envelopes, (layout.envelope.width_in, layout.envelope.height_in));
+  std::fs::write(output, pdf).map_err(|e| format!("Could not write {}: {e}", output.display()))
 }
 
-/// Reads the address book. Rows with a blank column are skipped; the first complete row is the
-/// sender.
-fn get_recipients(csv_path: &str) -> Result<Vec<Recipient>, String> {
-  let mut csv = Reader::from_path(csv_path).map_err(|e| format!("Could not open {csv_path}: {e}"))?;
-  let mut recipients = Vec::new();
-  for row in csv.deserialize::<RecipientEntry>() {
-    let row = row.map_err(|e| format!("Could not read {csv_path}: {e}"))?;
-    recipients.extend(row.into_recipient());
+/// The CLI: one envelope per complete row after the sender, using the saved layout with the
+/// size and font given on the command line.
+pub fn generate_letters(params: &LetterParams, progress: &impl Progress) -> Result<(), String> {
+  let mut layout = Settings::load().layout;
+  layout.envelope = EnvelopeSize::custom(params.letter_width, params.letter_height);
+  layout.font = Some(FontChoice {
+    path: params.font.clone().into(),
+    index: 0,
+    family: String::new(),
+  });
+  let font = load_font(layout.font.as_ref())?;
+
+  let book = AddressBook::load(Path::new(&params.csv))?;
+  let (sender, sender_entry) = return_address(&book, &layout);
+  let recipients: Vec<Vec<String>> = book
+    .entries
+    .iter()
+    .enumerate()
+    .filter(|(i, _)| Some(*i) != sender_entry)
+    .filter_map(|(_, entry)| entry.address.as_ref())
+    .map(|address| address.lines(layout.line_style()))
+    .collect();
+  if recipients.is_empty() {
+    return Err(format!("{} has no complete rows to address", params.csv));
   }
-  Ok(recipients)
+  export_pdf(
+    &layout,
+    &font,
+    sender.as_deref(),
+    &recipients,
+    Path::new(&params.output),
+    progress,
+  )
 }
 
-/// Places each letter as a full-page image, one per page.
-fn build_pdf(letters: Vec<Bitmap>, (width, height): (f32, f32)) -> Vec<u8> {
-  let (page_width, page_height) = (Mm(width * 25.4), Mm(height * 25.4));
+/// A PDF with each bitmap as a full page of `size` inches.
+fn envelope_pdf(envelopes: Vec<Bitmap>, (width_in, height_in): (f32, f32)) -> Vec<u8> {
   let mut doc = PdfDocument::new("Letters");
-  let pages = letters
+  let pages = envelopes
     .into_iter()
-    .map(|letter| {
-      let id = doc.add_image(&RawImage {
-        pixels: RawImageData::U8(letter.pixels),
-        width: letter.width,
-        height: letter.height,
-        data_format: RawImageFormat::R8,
-        tag: Vec::new(),
-      });
+    .map(|envelope| {
+      let dpi = envelope.width as f32 / width_in;
+      let id = doc.add_image(&grey_image(envelope));
       let place = Op::UseXobject {
         id,
         transform: XObjectTransform {
-          dpi: Some(DPI),
+          dpi: Some(dpi),
           ..Default::default()
         },
       };
-      PdfPage::new(page_width, page_height, vec![place])
+      PdfPage::new(Mm(width_in * 25.4), Mm(height_in * 25.4), vec![place])
     })
     .collect();
   doc.with_pages(pages).save(&PdfSaveOptions::default(), &mut Vec::new())
+}
+
+pub fn grey_image(bitmap: Bitmap) -> RawImage {
+  RawImage {
+    pixels: RawImageData::U8(bitmap.pixels),
+    width: bitmap.width,
+    height: bitmap.height,
+    data_format: RawImageFormat::R8,
+    tag: Vec::new(),
+  }
 }

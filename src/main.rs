@@ -7,10 +7,17 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::args::LetterParams;
 use crate::generate::{Progress, generate_letters};
 
+pub mod address;
 pub mod args;
-pub mod entry;
+pub mod calibration;
 pub mod generate;
-pub mod letter;
+pub mod history;
+pub mod layout;
+pub mod placement;
+#[cfg(unix)]
+pub mod printing;
+pub mod render;
+pub mod settings;
 pub mod ui;
 
 fn main() -> ExitCode {
