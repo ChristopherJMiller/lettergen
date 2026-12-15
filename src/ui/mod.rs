@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ab_glyph::FontArc;
 use eframe::egui;
 use jiff::civil::Date;
 
@@ -21,7 +20,7 @@ use crate::address::{AddressBook, export_stem, latest_export};
 use crate::generate::{Progress, export_pdf, return_address};
 use crate::history::{History, today};
 use crate::layout::FontChoice;
-use crate::render::{fallback_font, load_font};
+use crate::render::{Typeface, fallback_font, load_font};
 use crate::settings::Settings;
 
 /// Opens the Letter Gen window and blocks until it is closed.
@@ -104,7 +103,7 @@ pub(crate) struct LetterApp {
   history: History,
   today: Date,
 
-  font: FontArc,
+  font: Typeface,
   font_for: Option<Option<FontChoice>>,
   font_error: Option<String>,
   system_fonts: layout_editor::SystemFonts,

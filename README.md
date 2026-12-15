@@ -43,9 +43,13 @@ edge.
 
 The **Layout** tab sets the envelope size, the font (any installed font or a font file), the
 return address (the sheet's first complete row, custom text, or none), and the recipient block.
-The recipient block can be centred lines or an aligned block, with size, spacing, ALL CAPITALS,
-and a CANADA line for Canadian postal codes. You can also drag either address on the preview to
-move it.
+The recipient block can be centred lines or an aligned block, with size, ALL CAPITALS, and a
+CANADA line for Canadian postal codes. You can also drag either address on the preview to move it.
+
+**Spacing** applies to both addresses: the font's own kerning and ligatures (on by default), extra
+space between letters, the width of spaces between words, the gap before a ZIP or postal code (two
+spaces by default, as Canada Post asks), and line spacing. If a font looks cramped or uneven, try
+a little letter spacing (2–5 %) before changing the font.
 
 ## Files
 

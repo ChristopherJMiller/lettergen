@@ -127,10 +127,11 @@ pub(super) fn show(app: &mut LetterApp, ui: &mut egui::Ui) {
     let layout = &mut app.settings.layout;
     return_address(layout, ui);
     recipient(layout, ui);
+    spacing(layout, ui);
 
     ui.add_space(14.0);
     let reset = ui
-      .button("Reset positions and sizes")
+      .button("Reset positions, sizes and spacing")
       .on_hover_text("Keeps the envelope size, font and return address text");
     if reset.clicked() {
       *layout = Layout {
@@ -307,17 +308,69 @@ fn recipient(layout: &mut Layout, ui: &mut egui::Ui) {
       ui.label("Size");
       ui.add(points(&mut layout.recipient_size_pt));
       ui.end_row();
-      ui.label("Line spacing");
+    });
+  ui.checkbox(&mut layout.uppercase, "ALL CAPITALS");
+  ui.checkbox(&mut layout.canada_line, "Add CANADA under Canadian addresses")
+    .on_hover_text("Also spaces postal codes as A1A 1A1");
+}
+
+/// Spacing for both addresses.
+fn spacing(layout: &mut Layout, ui: &mut egui::Ui) {
+  section(ui, "Spacing");
+  ui.checkbox(&mut layout.kerning, "Use the font's kerning")
+    .on_hover_text("Tucks together pairs like \"To\" and \"Wa\" as the font's designer set them");
+  egui::Grid::new("spacing grid")
+    .num_columns(2)
+    .spacing([8.0, 6.0])
+    .show(ui, |ui| {
+      ui.label("Letters");
+      ui.add(
+        DragValue::new(&mut layout.letter_spacing_pct)
+          .speed(0.1)
+          .range(-10.0..=40.0)
+          .max_decimals(1)
+          .suffix(" %"),
+      )
+      .on_hover_text("Extra space after each letter, as a percentage of the font size");
+      ui.end_row();
+      ui.label("Words");
+      ui.add(
+        DragValue::new(&mut layout.word_spacing_pct)
+          .speed(1.0)
+          .range(25.0..=400.0)
+          .max_decimals(0)
+          .suffix(" %"),
+      )
+      .on_hover_text("The width of a space, compared with the font's own");
+      ui.end_row();
+      ui.label("Before postal code");
+      ui.add(
+        DragValue::new(&mut layout.postal_gap_spaces)
+          .speed(0.05)
+          .range(0.5..=8.0)
+          .custom_formatter(|n, _| {
+            let n = (n * 10.0).round() / 10.0;
+            if n == 1.0 {
+              "1 space".to_string()
+            } else {
+              format!("{n} spaces")
+            }
+          })
+          .custom_parser(|text| text.split_whitespace().next()?.parse().ok()),
+      )
+      .on_hover_text(
+        "The gap between the state or province and the ZIP or postal code. Canada Post asks for two spaces.",
+      );
+      ui.end_row();
+      ui.label("Lines");
       ui.add(
         DragValue::new(&mut layout.line_spacing)
           .speed(0.01)
           .range(0.7..=2.5)
           .fixed_decimals(2)
           .suffix("×"),
-      );
+      )
+      .on_hover_text("Multiplies the font's own line height");
       ui.end_row();
     });
-  ui.checkbox(&mut layout.uppercase, "ALL CAPITALS");
-  ui.checkbox(&mut layout.canada_line, "Add CANADA under Canadian addresses")
-    .on_hover_text("Also spaces postal codes as A1A 1A1");
 }

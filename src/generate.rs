@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ab_glyph::FontArc;
 use printpdf::{
   Mm, Op, PdfDocument, PdfPage, PdfSaveOptions, RawImage, RawImageData, RawImageFormat, XObjectTransform,
 };
@@ -10,7 +9,7 @@ use rayon::prelude::*;
 use crate::address::AddressBook;
 use crate::args::LetterParams;
 use crate::layout::{EnvelopeSize, FontChoice, Layout, ReturnAddress};
-use crate::render::{Bitmap, load_font, render_envelope};
+use crate::render::{Bitmap, Typeface, load_font, render_envelope};
 use crate::settings::Settings;
 
 /// Resolution of exported PDFs, in dots per inch.
@@ -64,7 +63,7 @@ pub fn custom_return_lines(layout: &Layout) -> Option<Vec<String>> {
 /// Renders envelopes in parallel at `dpi`.
 pub fn render_all(
   layout: &Layout,
-  font: &FontArc,
+  font: &Typeface,
   sender: Option<&[String]>,
   recipients: &[Vec<String>],
   dpi: f32,
@@ -85,7 +84,7 @@ pub fn render_all(
 /// Saves one envelope-sized page per recipient as a PDF.
 pub fn export_pdf(
   layout: &Layout,
-  font: &FontArc,
+  font: &Typeface,
   sender: Option<&[String]>,
   recipients: &[Vec<String>],
   output: &Path,

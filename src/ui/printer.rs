@@ -6,7 +6,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ab_glyph::FontArc;
 use eframe::egui::{self, Color32, DragValue, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 
 use super::LetterApp;
@@ -15,7 +14,7 @@ use crate::generate::{Progress, render_all};
 use crate::layout::{EnvelopeSize, Layout, RectIn};
 use crate::placement::{Align, Profile, full_page_pdf, placed_pdf};
 use crate::printing::{Capabilities, CupsClient, JobOptions, JobState, JobStatus, Margins, PrinterInfo, PrinterState};
-use crate::render::render_envelope;
+use crate::render::{Typeface, render_envelope};
 use crate::settings::profile_key;
 
 /// How often the selected printer's status is refreshed while nothing is printing.
@@ -819,7 +818,7 @@ pub(super) struct SessionSetup {
   uri: String,
   profile: Profile,
   layout: Layout,
-  font: FontArc,
+  font: Typeface,
   sender: Option<Vec<String>>,
   dpi: f32,
   queue: VecDeque<(usize, Vec<String>)>,

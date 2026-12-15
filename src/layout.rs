@@ -107,6 +107,14 @@ pub struct Layout {
 
   /// Multiplier on the font's natural line height.
   pub line_spacing: f32,
+  /// Apply the font's own kerning (and ligatures).
+  pub kerning: bool,
+  /// Extra space after each letter, as a percentage of the font size.
+  pub letter_spacing_pct: f32,
+  /// The width of a space, as a percentage of the font's own.
+  pub word_spacing_pct: f32,
+  /// The gap between the state or province and a ZIP or postal code that ends a line, in spaces.
+  pub postal_gap_spaces: f32,
   pub uppercase: bool,
   pub canada_line: bool,
 }
@@ -126,6 +134,11 @@ impl Default for Layout {
       recipient_shift_in: 0.0,
       recipient_size_pt: 16.0,
       line_spacing: 1.0,
+      kerning: true,
+      letter_spacing_pct: 0.0,
+      word_spacing_pct: 100.0,
+      // Canada Post asks for two spaces between the province and the postal code.
+      postal_gap_spaces: 2.0,
       uppercase: false,
       canada_line: true,
     }

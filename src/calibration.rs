@@ -6,11 +6,9 @@
 //! 2. One envelope with a line exactly 1 in from its left edge and another 1 in from its top edge.
 //!    Measuring where they really landed gives the correction in one step.
 
-use ab_glyph::Font;
-
 use crate::layout::EnvelopeSize;
 use crate::placement::Profile;
-use crate::render::{Bitmap, label_width};
+use crate::render::{Bitmap, Typeface, label_width};
 
 /// Where the measuring lines go on the envelope test, in inches from the left and top edges.
 pub const MEASURE_AT_IN: f32 = 1.0;
@@ -21,13 +19,7 @@ fn px(inches: f32, dpi: f32) -> i64 {
 }
 
 /// The plain-paper test: a whole page with the envelope's outline and artwork where they'd print.
-pub fn plain_paper_test(
-  profile: &Profile,
-  envelope: &EnvelopeSize,
-  art: &Bitmap,
-  font: &impl Font,
-  dpi: f32,
-) -> Bitmap {
+pub fn plain_paper_test(profile: &Profile, envelope: &EnvelopeSize, art: &Bitmap, font: &Typeface, dpi: f32) -> Bitmap {
   let (page_width, page_height) = profile.page_in();
   let mut page = Bitmap::new(px(page_width, dpi) as usize, px(page_height, dpi) as usize);
   let (x, y) = profile.origin_in(envelope);
@@ -80,7 +72,7 @@ pub fn plain_paper_test(
 }
 
 /// The one-envelope test, drawn as the envelope is read: lines 1 in from the left and top edges.
-pub fn envelope_test(envelope: &EnvelopeSize, font: &impl Font, dpi: f32) -> Bitmap {
+pub fn envelope_test(envelope: &EnvelopeSize, font: &Typeface, dpi: f32) -> Bitmap {
   let (width, height) = (envelope.width_in, envelope.height_in);
   let mut art = Bitmap::new(px(width, dpi) as usize, px(height, dpi) as usize);
   let line = px(0.008, dpi).max(1);

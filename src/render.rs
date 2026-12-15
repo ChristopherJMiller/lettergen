@@ -1,8 +1,12 @@
 //! Draws an envelope's artwork into a greyscale bitmap, from a [`Layout`] in physical units at any
 //! resolution. The same renderer feeds the on-screen preview, PDF export and printing.
 
-use ab_glyph::{Font, FontArc, FontVec, Glyph, GlyphId, PxScale, ScaleFont, point};
+use std::ops::Range;
 
+use ab_glyph::{Font, FontArc, FontVec, Glyph, GlyphId, PxScale, PxScaleFont, ScaleFont, point};
+use harfrust::{Feature, ShapeOptions, ShaperFont, Tag};
+
+use crate::address::postal_code_gap;
 use crate::layout::{FontChoice, Layout, RecipientStyle, RectIn, usps};
 
 /// How close to the edge text may come before most printers clip it.
@@ -37,7 +41,7 @@ impl Bitmap {
   }
 
   /// Draws laid-out glyphs with the top-left of the line at `(left, top)`.
-  fn draw_text(&mut self, font: &impl Font, glyphs: &[Glyph], (left, top): (f32, f32)) {
+  fn draw_text(&mut self, font: &FontArc, glyphs: &[Glyph], (left, top): (f32, f32)) {
     for glyph in glyphs {
       let Some(outline) = font.outline_glyph(glyph.clone()) else {
         continue;
@@ -127,56 +131,205 @@ impl Bitmap {
 
   /// Writes one line of text at `size_pt` with its top-left corner at `(left, top)` pixels, and
   /// returns its width in pixels.
-  pub fn draw_label(&mut self, font: &impl Font, size_pt: f32, dpi: f32, text: &str, (left, top): (f32, f32)) -> f32 {
-    let glyphs = layout_line(font, scale_for(font, size_pt, dpi), text);
-    self.draw_text(font, &glyphs, (left, top));
-    line_width(font, &glyphs)
+  pub fn draw_label(&mut self, face: &Typeface, size_pt: f32, dpi: f32, text: &str, (left, top): (f32, f32)) -> f32 {
+    let glyphs = layout_line(
+      face,
+      scale_for(&face.font, size_pt, dpi),
+      text,
+      &Spacing::default(),
+      None,
+    );
+    self.draw_text(&face.font, &glyphs, (left, top));
+    line_width(&face.font, &glyphs)
   }
 }
 
 /// Width in pixels of `text` at `size_pt`.
-pub fn label_width(font: &impl Font, size_pt: f32, dpi: f32, text: &str) -> f32 {
-  line_width(font, &layout_line(font, scale_for(font, size_pt, dpi), text))
+pub fn label_width(face: &Typeface, size_pt: f32, dpi: f32, text: &str) -> f32 {
+  let scale = scale_for(&face.font, size_pt, dpi);
+  line_width(&face.font, &layout_line(face, scale, text, &Spacing::default(), None))
+}
+
+/// A font, loaded both for drawing glyphs and for shaping text. Shaping applies the font's kerning
+/// and ligatures from its OpenType tables, where most fonts keep them.
+#[derive(Clone)]
+pub struct Typeface {
+  font: FontArc,
+  /// `None` if the shaper can't read the font; lines are then laid out a character at a time.
+  shaping: Option<harfrust::Font>,
 }
 
 /// Loads the layout's font, or the built-in fallback when none is chosen.
-pub fn load_font(choice: Option<&FontChoice>) -> Result<FontArc, String> {
+pub fn load_font(choice: Option<&FontChoice>) -> Result<Typeface, String> {
   let Some(choice) = choice else {
     return Ok(fallback_font());
   };
   let shown = choice.path.display();
   let data = std::fs::read(&choice.path).map_err(|e| format!("Could not open font {shown}: {e}"))?;
+  let shaping = harfrust::Font::new(data.clone(), choice.index);
   let font = FontVec::try_from_vec_and_index(data, choice.index)
     .map_err(|_| format!("{shown} is not a TrueType or OpenType font"))?;
-  Ok(FontArc::new(font))
+  Ok(Typeface {
+    font: FontArc::new(font),
+    shaping,
+  })
 }
 
-pub fn fallback_font() -> FontArc {
-  FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).expect("bundled font is valid")
+pub fn fallback_font() -> Typeface {
+  let data = epaint_default_fonts::UBUNTU_LIGHT;
+  Typeface {
+    font: FontArc::try_from_slice(data).expect("bundled font is valid"),
+    shaping: harfrust::Font::new(data, 0),
+  }
 }
 
-/// Lays out one line of text with kerning, its top edge at y = 0.
-fn layout_line(font: &impl Font, scale: PxScale, text: &str) -> Vec<Glyph> {
-  let font = font.as_scaled(scale);
+/// How letters, words and postal codes are spaced, from the layout's settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spacing {
+  pub kerning: bool,
+  /// Extra space after each letter, in ems.
+  pub letter_em: f32,
+  /// Multiplier on the width of a space.
+  pub word: f32,
+  /// The gap before a postal code, in (adjusted) spaces.
+  pub postal_spaces: f32,
+}
+
+impl Default for Spacing {
+  fn default() -> Self {
+    Self {
+      kerning: true,
+      letter_em: 0.0,
+      word: 1.0,
+      postal_spaces: 1.0,
+    }
+  }
+}
+
+impl Spacing {
+  pub fn of(layout: &Layout) -> Self {
+    Self {
+      kerning: layout.kerning,
+      letter_em: layout.letter_spacing_pct / 100.0,
+      word: layout.word_spacing_pct / 100.0,
+      postal_spaces: layout.postal_gap_spaces,
+    }
+  }
+}
+
+/// A glyph placed by shaping, in pixels, before spacing is adjusted.
+struct Shaped {
+  id: GlyphId,
+  /// Byte offset of the text it came from.
+  cluster: usize,
+  advance: f32,
+  x_offset: f32,
+  y_offset: f32,
+}
+
+impl Typeface {
+  /// Shapes `text` with the font's own features, kerning included unless turned off.
+  fn shape(&self, scaled: &PxScaleFont<&FontArc>, text: &str, spacing: &Spacing) -> Option<Vec<Shaped>> {
+    let font = self.shaping.as_ref()?;
+    let mut buffer = harfrust::Buffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    let off = |tag: &[u8; 4]| Feature::new(Tag::new(tag), 0, ..);
+    let mut features = Vec::new();
+    if !spacing.kerning {
+      features.push(off(b"kern"));
+    }
+    if spacing.letter_em != 0.0 {
+      // A ligature would hold together letters that letter spacing should spread apart.
+      features.extend([off(b"liga"), off(b"clig")]);
+    }
+    harfrust::shape(
+      &ShaperFont::new(font),
+      &mut buffer,
+      ShapeOptions::new().features(&features),
+    )
+    .ok()?;
+    // Shaping works in font units.
+    let (x, y) = (scaled.h_scale_factor(), scaled.v_scale_factor());
+    buffer
+      .glyph_infos()
+      .iter()
+      .zip(buffer.glyph_positions())
+      .map(|(info, position)| {
+        Some(Shaped {
+          id: GlyphId(u16::try_from(info.glyph_id).ok()?),
+          cluster: info.cluster as usize,
+          advance: position.x_advance as f32 * x,
+          x_offset: position.x_offset as f32 * x,
+          y_offset: position.y_offset as f32 * y,
+        })
+      })
+      .collect()
+  }
+}
+
+/// A character at a time, with kerning only from the font's legacy `kern` table: the fallback when
+/// the shaper can't read the font.
+fn unshaped(scaled: &PxScaleFont<&FontArc>, text: &str, spacing: &Spacing) -> Vec<Shaped> {
+  let mut glyphs: Vec<Shaped> = Vec::new();
+  for (cluster, c) in text.char_indices() {
+    let id = scaled.glyph_id(c);
+    if let Some(previous) = glyphs.last_mut().filter(|_| spacing.kerning) {
+      previous.advance += scaled.kern(previous.id, id);
+    }
+    glyphs.push(Shaped {
+      id,
+      cluster,
+      advance: scaled.h_advance(id),
+      x_offset: 0.0,
+      y_offset: 0.0,
+    });
+  }
+  glyphs
+}
+
+/// Lays out one line of text, its top edge at y = 0. `postal_gap` is the byte range of the
+/// whitespace before a postal code, which becomes `spacing.postal_spaces` spaces wide.
+fn layout_line(
+  face: &Typeface,
+  scale: PxScale,
+  text: &str,
+  spacing: &Spacing,
+  postal_gap: Option<Range<usize>>,
+) -> Vec<Glyph> {
+  let scaled = face.font.as_scaled(scale);
+  let shaped = face
+    .shape(&scaled, text, spacing)
+    .unwrap_or_else(|| unshaped(&scaled, text, spacing));
+  let em = face.font.units_per_em().unwrap_or(1000.0) * scaled.h_scale_factor();
+  let space = scaled.h_advance(scaled.glyph_id(' ')) * spacing.word;
   let mut caret = 0.0;
-  let mut previous: Option<GlyphId> = None;
-  text
-    .chars()
-    .map(|c| {
-      let id = font.glyph_id(c);
-      if let Some(previous) = previous {
-        caret += font.kern(previous, id);
-      }
-      previous = Some(id);
-      let glyph = id.with_scale_and_position(scale, point(caret, font.ascent()));
-      caret += font.h_advance(id);
-      glyph
-    })
-    .collect()
+  let mut gap_placed = false;
+  let mut glyphs = Vec::with_capacity(shaped.len());
+  for (i, glyph) in shaped.iter().enumerate() {
+    let position = point(caret + glyph.x_offset, scaled.ascent() - glyph.y_offset);
+    glyphs.push(glyph.id.with_scale_and_position(scale, position));
+    let mut advance = if postal_gap.as_ref().is_some_and(|gap| gap.contains(&glyph.cluster)) {
+      // However many spaces were typed, the gap is the set width.
+      let width = if gap_placed { 0.0 } else { space * spacing.postal_spaces };
+      gap_placed = true;
+      width
+    } else if text[glyph.cluster..].starts_with(char::is_whitespace) {
+      glyph.advance * spacing.word
+    } else {
+      glyph.advance
+    };
+    // Between letters, not between the glyphs of one letter (an accent, say) or after the last.
+    if shaped.get(i + 1).is_some_and(|next| next.cluster != glyph.cluster) {
+      advance += spacing.letter_em * em;
+    }
+    caret += advance;
+  }
+  glyphs
 }
 
 /// Width in pixels from the left edge of the first glyph's ink to the right edge of the last.
-fn line_width(font: &impl Font, glyphs: &[Glyph]) -> f32 {
+fn line_width(font: &FontArc, glyphs: &[Glyph]) -> f32 {
   let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else {
     return 0.0;
   };
@@ -192,7 +345,7 @@ fn line_width(font: &impl Font, glyphs: &[Glyph]) -> f32 {
 }
 
 /// Font scale for a size in points at `dpi`, measured on the em square like other apps.
-fn scale_for(font: &impl Font, size_pt: f32, dpi: f32) -> PxScale {
+fn scale_for(font: &FontArc, size_pt: f32, dpi: f32) -> PxScale {
   let px_per_em = size_pt / 72.0 * dpi;
   let em_to_height = font.units_per_em().map_or(1.0, |upem| font.height_unscaled() / upem);
   PxScale::from(px_per_em * em_to_height)
@@ -215,11 +368,13 @@ pub struct Rendered {
 /// the recipient's lines in the read area.
 pub fn render_envelope(
   layout: &Layout,
-  font: &impl Font,
+  face: &Typeface,
   sender: Option<&[String]>,
   recipient: &[String],
   dpi: f32,
 ) -> Rendered {
+  let font = &face.font;
+  let spacing = Spacing::of(layout);
   let (width_in, height_in) = (layout.envelope.width_in, layout.envelope.height_in);
   let mut bitmap = Bitmap::new((width_in * dpi).round() as usize, (height_in * dpi).round() as usize);
   let mut blocks = Vec::new();
@@ -234,8 +389,9 @@ pub fn render_envelope(
     let advance = line_advance(scale);
     let (left, top) = (layout.return_left_in * dpi, layout.return_top_in * dpi);
     let mut widest: f32 = 0.0;
-    for (i, line) in lines.iter().enumerate() {
-      let glyphs = layout_line(font, scale, line);
+    let gaps = postal_gaps(lines);
+    for (i, (line, gap)) in lines.iter().zip(gaps).enumerate() {
+      let glyphs = layout_line(face, scale, line, &spacing, gap);
       widest = widest.max(line_width(font, &glyphs));
       bitmap.draw_text(font, &glyphs, (left, top + i as f32 * advance));
     }
@@ -259,8 +415,9 @@ pub fn render_envelope(
   let max_width = read_area.width * dpi;
   let laid_out: Vec<(Vec<Glyph>, f32)> = recipient
     .iter()
-    .map(|line| {
-      let glyphs = layout_line(font, base, line);
+    .zip(postal_gaps(recipient))
+    .map(|(line, gap)| {
+      let glyphs = layout_line(face, base, line, &spacing, gap.clone());
       let width = line_width(font, &glyphs);
       if width <= max_width {
         return (glyphs, width);
@@ -274,7 +431,7 @@ pub fn render_envelope(
           break;
         }
         scale *= max_width / width * 0.995;
-        glyphs = layout_line(font, PxScale::from(scale), line);
+        glyphs = layout_line(face, PxScale::from(scale), line, &spacing, gap.clone());
         width = line_width(font, &glyphs);
       }
       (glyphs, width)
@@ -306,6 +463,16 @@ pub fn render_envelope(
     blocks,
     warnings,
   }
+}
+
+/// The gap before the postal code, on the last line of a block that ends in one (the city line;
+/// a street line like "PO Box 12345" above it is left alone).
+fn postal_gaps(lines: &[String]) -> Vec<Option<Range<usize>>> {
+  let mut gaps = vec![None; lines.len()];
+  if let Some(i) = lines.iter().rposition(|line| postal_code_gap(line).is_some()) {
+    gaps[i] = postal_code_gap(&lines[i]);
+  }
+  gaps
 }
 
 /// The envelope minus the margin printers can't reach.
@@ -386,6 +553,101 @@ mod tests {
     let first = rows_with_ink(top..top + line_px);
     let second = rows_with_ink(top + line_px..top + 2 * line_px);
     assert!(first.abs_diff(second) <= 3, "{first} vs {second}");
+  }
+
+  /// Ink width in pixels of one line at 100 px per em.
+  fn width(face: &Typeface, text: &str, spacing: Spacing) -> f32 {
+    let scale = scale_for(&face.font, 72.0, 100.0);
+    let gap = postal_gaps(&[text.to_string()]).remove(0);
+    line_width(&face.font, &layout_line(face, scale, text, &spacing, gap))
+  }
+
+  #[test]
+  fn shaping_applies_the_fonts_kerning() {
+    // The bundled font, like most, keeps its kerning in GPOS, which only shaping reads.
+    let face = fallback_font();
+    let kerned = width(&face, "AVATAR WAVE", Spacing::default());
+    let unkerned = width(
+      &face,
+      "AVATAR WAVE",
+      Spacing {
+        kerning: false,
+        ..Default::default()
+      },
+    );
+    assert!(kerned < unkerned - 10.0, "{kerned} vs {unkerned}");
+    // The fallback layout agrees on unkerned widths.
+    let scaled = face.font.as_scaled(scale_for(&face.font, 72.0, 100.0));
+    let simple: f32 = unshaped(
+      &scaled,
+      "AVATAR",
+      &Spacing {
+        kerning: false,
+        ..Default::default()
+      },
+    )
+    .iter()
+    .map(|glyph| glyph.advance)
+    .sum();
+    let shaped = face
+      .shape(
+        &scaled,
+        "AVATAR",
+        &Spacing {
+          kerning: false,
+          ..Default::default()
+        },
+      )
+      .unwrap();
+    assert!((shaped.iter().map(|glyph| glyph.advance).sum::<f32>() - simple).abs() < 1.0);
+  }
+
+  #[test]
+  fn spacing_widens_lines_by_what_was_asked() {
+    let face = fallback_font();
+    let scaled = face.font.as_scaled(scale_for(&face.font, 72.0, 100.0));
+    let space = scaled.h_advance(scaled.glyph_id(' '));
+    let line = "Portland, OR  97201";
+    let one = width(&face, line, Spacing::default());
+    let three = width(
+      &face,
+      line,
+      Spacing {
+        postal_spaces: 3.0,
+        ..Default::default()
+      },
+    );
+    // Two typed spaces still make a one-space gap, then three.
+    assert!((three - one - 2.0 * space).abs() < 1.5, "{one} {three} {space}");
+    assert!((width(&face, "Portland, OR 97201", Spacing::default()) - one).abs() < 0.5);
+
+    let words = width(
+      &face,
+      line,
+      Spacing {
+        word: 2.0,
+        ..Default::default()
+      },
+    );
+    // The space after the comma, and the postal gap, which is counted in widened spaces.
+    assert!((words - one - 2.0 * space).abs() < 1.5, "{one} {words}");
+
+    let letters = width(
+      &face,
+      "ABCDE",
+      Spacing {
+        letter_em: 0.1,
+        ..Default::default()
+      },
+    );
+    let plain = width(&face, "ABCDE", Spacing::default());
+    assert!((letters - plain - 4.0 * 10.0).abs() < 1.5, "{plain} {letters}");
+  }
+
+  #[test]
+  fn only_the_last_postal_line_gets_the_gap() {
+    let gaps = postal_gaps(&lines(&["A Friend", "PO Box 12345", "Portland, OR 97201", "CANADA"]));
+    assert_eq!(gaps, [None, None, Some(12..13), None]);
   }
 
   #[test]

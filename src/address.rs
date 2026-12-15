@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,31 @@ fn canadian_postal_code(zip: &str) -> Option<String> {
   })
 }
 
+/// The whitespace before a ZIP code or Canadian postal code that ends a line, such as the space in
+/// "Portland, OR 97201" or before "V8W 1A1", as a byte range. Lets the layout widen that gap.
+pub fn postal_code_gap(line: &str) -> Option<Range<usize>> {
+  let line = line.trim_end();
+  let bytes = line.as_bytes();
+  // 9 is any digit and A any letter. The patterns are ASCII, so a match starts on a char boundary.
+  let ends_with = |pattern: &str| {
+    bytes.len() >= pattern.len()
+      && bytes[bytes.len() - pattern.len()..]
+        .iter()
+        .zip(pattern.bytes())
+        .all(|(&c, p)| match p {
+          b'9' => c.is_ascii_digit(),
+          b'A' => c.is_ascii_alphabetic(),
+          p => c == p,
+        })
+  };
+  let code = ["99999-9999", "99999", "A9A 9A9", "A9A9A9"]
+    .into_iter()
+    .find(|pattern| ends_with(pattern))?;
+  let code_start = line.len() - code.len();
+  let text_end = line[..code_start].trim_end().len();
+  (text_end > 0 && text_end < code_start).then_some(text_end..code_start)
+}
+
 /// One person in the address book. `address` is `None` while the address hasn't been collected yet.
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -178,6 +204,22 @@ pub fn export_stem(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn finds_the_gap_before_a_postal_code() {
+    fn gap(line: &str) -> Option<&str> {
+      postal_code_gap(line).map(|range| &line[range])
+    }
+    assert_eq!(gap("Portland, OR 97201"), Some(" "));
+    assert_eq!(gap("Portland, OR  97201-1234 "), Some("  "));
+    assert_eq!(gap("Victoria, BC V8W 1A1"), Some(" "));
+    assert_eq!(gap("VICTORIA BC V8W1A1"), Some(" "));
+    assert_eq!(gap("Montréal, QC h2x 1y4"), Some(" "));
+    assert_eq!(gap("CANADA"), None);
+    assert_eq!(gap("97201"), None);
+    assert_eq!(gap("Order 123456"), None);
+    assert_eq!(gap("22 Road Ave"), None);
+  }
 
   fn address(zip: &str) -> Address {
     Address {

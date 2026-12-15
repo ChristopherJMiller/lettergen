@@ -2333,6 +2333,7 @@ dependencies = [
  "env_logger",
  "epaint_default_fonts",
  "fontdb",
+ "harfrust",
  "indicatif",
  "ipp",
  "jiff",
